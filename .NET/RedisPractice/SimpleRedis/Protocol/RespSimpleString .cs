@@ -1,21 +1,21 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
-
-namespace SimpleRedis.Protocol
+﻿namespace SimpleRedis.Protocol
 {
     /// <summary>
     /// RESP协议响应数据的简单字符串类型
     /// </summary>
     public sealed class RespSimpleString : RespValue
     {
+        public byte[]? Data { get; init; }
+
         public string Value { get; }
 
-        public RespSimpleString(string value)
+        public override string ToString()
         {
-            Value = value;
+            if (Data == null)
+            {
+                return string.Empty;
+            }
+            return System.Text.Encoding.UTF8.GetString(Data);
         }
     }
 }

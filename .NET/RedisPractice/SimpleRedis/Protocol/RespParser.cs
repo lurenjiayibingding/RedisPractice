@@ -12,6 +12,34 @@ namespace SimpleRedis.Protocol
     public class RespParser
     {
         /// <summary>
+        /// 当前的解析状态
+        /// </summary>
+        private RespParseState parseState;
+
+        /// <summary>
+        /// 本次解析第一个字节
+        /// </summary>
+        private byte startByte;
+
+        /// <summary>
+        /// 已经解析好的字节集合
+        /// </summary>
+        private List<byte> cacheContent;
+
+        /// <summary>
+        /// 上一个字符是否为'\r'
+        /// </summary>
+        private bool prevIsCR = false;
+
+        /// <summary>
+        /// 构造函数
+        /// </summary>
+        public RespParser()
+        {
+            parseState = RespParseState.ReadingTerminator;
+        }
+
+        /// <summary>
         /// 将输入的命令转换为redis协议
         /// </summary>
         /// <param name="command">输入的命令</param>
@@ -41,76 +69,116 @@ namespace SimpleRedis.Protocol
         }
 
         /// <summary>
-        /// 转换Redis服务端响应的数据
+        /// 解析TCP中的字节流
         /// </summary>
-        /// <param name="bytes"></param>
-        /// <returns></returns>
-        public static RespValue AnalysisRequest<T>(byte[] bytes)
+        /// <param name="responseBody"></param>
+        /// <exception cref="NotSupportedException"></exception>
+        public void AnalysisRequest(byte[] responseBody)
         {
-            var firstChar = bytes[0];
-            switch (firstChar)
+            if (responseBody == null || responseBody.Length == 0)
             {
-                case (byte)'+'://响应数据为简单字符串
-                case (byte)'-'://响应数据为错误信息
-                case (byte)':'://响应数据为整数
-                    return AnalysisSimpleOrErrorString(bytes);
-                case (byte)'$'://响应数据为批量字符串
-                    return AnalysisBatchString(bytes);
-                case (byte)'*'://响应数据为数组
-                    break;
-                case (byte)'%'://响应数据为Map(哈希表)
-                    break;
-                case (byte)'~'://响应数据为Set(集合)
-                    break;
-                case (byte)'#'://响应数据为布尔值
-                    break;
-                case (byte)'_'://Null
-                    break;
-                case (byte)','://响应数据为浮点数
-                    break;
-                case (byte)'>'://响应数据为Push消息
-                    break;
-                default:
-                    break;
+                return;
             }
-            return null;
-        }
 
-        /// <summary>
-        /// 解析简单字符串或者错误信息
-        /// </summary>
-        /// <param name="bytes"></param>
-        /// <returns></returns>
-        private static RespSimpleString AnalysisSimpleOrErrorString(byte[] bytes)
-        {
-            var result = Encoding.UTF8.GetString(bytes[1..^2]);
-            return new RespSimpleString(result);
-        }
+            var bodyLength = responseBody.Length;
+            int currentIndex = 0;
 
-        /// <summary>
-        /// 解析批量字符串
-        /// </summary>
-        /// <param name="bytes"></param>
-        /// <returns></returns>
-        private static RespSimpleString AnalysisBatchString(byte[] bytes)
-        {
-            int lengthStartIndex = 1;
-            int lengthEndIndex = 1;
-            for (int i = 1; i < bytes.Length; i++)
+            while (currentIndex < bodyLength)
             {
-                if (bytes[i + 1] == '\r' && bytes[i + 2] == '\n')
+                if (parseState == RespParseState.ReadingTerminator)
                 {
-                    break;
+                    startByte = responseBody[currentIndex];
+                    parseState = RespParseState.ReadingType;
+                    cacheContent = new List<byte>();
+                    currentIndex++;
                 }
-                lengthEndIndex++;
-            }
 
-            var stringLength = Convert.ToInt32(Encoding.UTF8.GetString(bytes.AsSpan(lengthStartIndex, lengthEndIndex - lengthStartIndex + 1)));
-            if (stringLength <= 0)
-            {
-                return new RespSimpleString(string.Empty);
+                if (parseState == RespParseState.ReadingType)
+                {
+                    var readModel = GetRespParseMode(startByte);
+                    parseState = readModel switch
+                    {
+                        RespParseMode.ReadUntilCRLF => RespParseState.ReadingValue,
+                        RespParseMode.ReadByLength => RespParseState.ReadingLength,
+                        RespParseMode.ReadByCount => RespParseState.ReadingCount,
+                        _ => throw new NotSupportedException($"不支持的RESP协议类型: {startByte}")
+                    };
+                }
+
+                switch (parseState)
+                {
+                    case RespParseState.ReadingValue:
+                        ParseUntilCRLF(responseBody, ref currentIndex);
+                        break;
+                    case RespParseState.ReadingLength:
+                        break;
+                    case RespParseState.ReadingCount:
+                        break;
+                    default:
+                        break;
+                }
             }
-            return new RespSimpleString(Encoding.UTF8.GetString(bytes.AsSpan(lengthEndIndex + 3, stringLength)));
+        }
+
+        /// <summary>
+        /// 根据开始字符判断需要解析的模式
+        /// </summary>
+        /// <param name="startChar"></param>
+        /// <returns></returns>
+        /// <exception cref="NotSupportedException"></exception>
+        private RespParseMode GetRespParseMode(byte startChar)
+        {
+            switch (startChar)
+            {
+                case (byte)'+':
+                case (byte)'-':
+                case (byte)':':
+                    return RespParseMode.ReadUntilCRLF;
+                case (byte)'$':
+                    return RespParseMode.ReadByLength;
+                case (byte)'*':
+                    return RespParseMode.ReadByCount;
+                default:
+                    throw new NotSupportedException($"不支持的RESP协议类型: {startChar}");
+            }
+        }
+
+        private void ParseUntilCRLF(byte[] responseBody, ref int index)
+        {
+            while (index < responseBody.Length)
+            {
+                if (prevIsCR)
+                {
+                    if (responseBody[index] == (byte)'\n')
+                    {
+                        var respValue = new RespSimpleString
+                        {
+                            Data = cacheContent.ToArray()
+                        };
+
+
+                        parseState = RespParseState.ReadingTerminator;
+                        index++;
+                        prevIsCR = false;
+                        return;
+                    }
+                    else
+                    {
+                        cacheContent.Add((byte)'\r');
+                        prevIsCR = false;
+                    }
+                }
+                if (responseBody[index] == (byte)'\r')
+                {
+                    prevIsCR = true;
+                    index++;
+                }
+                else
+                {
+                    cacheContent.Add(responseBody[index]);
+                    index++;
+                }
+            }
         }
     }
 }
