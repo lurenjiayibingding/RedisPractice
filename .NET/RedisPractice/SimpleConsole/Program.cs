@@ -9,12 +9,29 @@ namespace SimpleConsole
         {
             try
             {
-                RedisClient redisClient = await RedisClient.GetClientAndAuthenticateAsync("127.0.0.1", 6379, "", "");
+                RedisClient redisClient = new RedisClient("127.0.0.1", 6379, "", "");
+                await redisClient.CreateClientAsync("127.0.0.1", 6379, "", "");
 
-                var redisComment = new RedisCommand(redisClient);
-                var result = await redisComment.SetAsync("name", "Tom");
-                Console.WriteLine(result);
-                Console.WriteLine("Hello, World!");
+                //_ = Task.Run(async () =>
+                //{
+                //    Console.WriteLine(await redisClient.ExecuteCommandAsync("get a"));
+                //});
+
+                _ = Task.Run(async () =>
+                {
+                    Console.WriteLine("set g " + await redisClient.ExecuteCommandAsync("set g gg"));
+                });
+                _ = Task.Run(async () =>
+                {
+                    Console.WriteLine("set h " + await redisClient.ExecuteCommandAsync("set h hh"));
+                });
+                _ = Task.Run(async () =>
+                {
+                    Console.WriteLine("PING " + await redisClient.ExecuteCommandAsync("PING"));
+                });
+
+
+                Console.ReadKey();
             }
             catch (Exception ex)
             {

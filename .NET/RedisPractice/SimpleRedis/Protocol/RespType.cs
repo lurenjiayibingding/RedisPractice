@@ -11,5 +11,10 @@ namespace SimpleRedis.Protocol
     /// </summary>
     public enum RespType
     {
+        SimpleString = 1,
+        Error = 2,
+        Integer = 3,
+        BulkString = 4,
+        Array = 5
     }
 }

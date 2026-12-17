@@ -1,3 +1,4 @@
+using SimpleRedis.Connection;
 using SimpleRedis.Enum;
 using SimpleRedis.Exceptions;
 using SimpleRedis.Helper;
@@ -10,32 +11,14 @@ namespace SimpleRedis
     /// <summary>
     /// 自定义的Redis客户端类，用于与Redis服务器进行通信
     /// </summary>
-    public class RedisClient : IDisposable
+    public class RedisClient
     {
         private readonly string _host;
         private readonly int _port;
         private readonly string _username;
         private readonly string _password;
         private readonly int _db;
-        private TcpClient _tcpClient;
-        private NetworkStream _stream;
-        private volatile AuthenticateStatusEnum _authenticateStatus;//0-未认证，1-认证中，2-认证成功，3-认证失败
-        private volatile TcpConnectStatusEnum _connectStatus;//0-未连接，1-连接中，2-连接成功，3-连接失败
-        private Timer _headTimer;
-        private static ConcurrentDictionary<string, Lazy<RedisClient>> redisClients = new();
-        private readonly SemaphoreSlim _connectSemaphoreSlim;
-        private readonly SemaphoreSlim _authSemaphoreSlim;
-        private readonly int _userCount;
-
-        /// <summary>
-        /// 释放资源
-        /// </summary>
-        public void Dispose()
-        {
-            redisClients.TryRemove(GetClientKey(_host, _port, _username), out _);
-            _stream?.Dispose();
-            _tcpClient?.Dispose();
-        }
+        private readonly RedisConnection _redisConnection;
 
         /// <summary>
         /// 构造函数
@@ -52,10 +35,7 @@ namespace SimpleRedis
             _username = userName;
             _password = password;
             _db = dbNum;
-            _tcpClient = new TcpClient();
-            _connectSemaphoreSlim = new SemaphoreSlim(1, 1);
-            _authSemaphoreSlim = new SemaphoreSlim(1, 1);
-            _userCount = 0;
+            _redisConnection = new RedisConnection(_host, _port);
         }
 
         /// <summary>
@@ -67,220 +47,14 @@ namespace SimpleRedis
         /// <param name="password"></param>
         /// <param name="dbNum"></param>
         /// <returns></returns>
-        public static RedisClient CreateClientAsync(string host, int port, string userName, string password, int dbNum = 0)
+        public async Task CreateClientAsync(string host, int port, string userName, string password, int dbNum = 0)
         {
-            var clientKey = GetClientKey(host, port, userName);
-            var lazyClient = redisClients.GetOrAdd(clientKey, _ => new Lazy<RedisClient>(() => new RedisClient(host, port, userName, password, dbNum)));
-            return lazyClient.Value;
+            _ = _redisConnection.ConnectionAsync();
         }
 
-        /// <summary>
-        /// 计算RedisClient在字典中的键，使用主机、端口和用户名的组合作为唯一标识
-        /// </summary>
-        /// <param name="host"></param>
-        /// <param name="port"></param>
-        /// <param name="userName"></param>
-        /// <returns></returns>
-        private static string GetClientKey(string host, int port, string userName)
+        public async Task<string> ExecuteCommandAsync(string command)
         {
-            return $"{host}:{port}:{userName}";
-        }
-
-        /// <summary>
-        /// 连接到Redis服务器端并且进行身份认证，设置心跳保活
-        /// </summary>
-        /// <returns></returns>
-        /// <exception cref="RedisNetworkException"></exception>
-        public async Task ConnectToServerAsync()
-        {
-            if (_connectStatus == TcpConnectStatusEnum.Connected)
-            {
-                return;
-            }
-
-            await _connectSemaphoreSlim.WaitAsync();
-            if (_connectStatus == TcpConnectStatusEnum.Connected)
-            {
-                return;
-            }
-
-            try
-            {
-                _connectStatus = TcpConnectStatusEnum.Connecting;
-                await _tcpClient.ConnectAsync(_host, _port);
-                _stream = _tcpClient.GetStream();
-                _connectStatus = TcpConnectStatusEnum.Connected;
-
-                if (!string.IsNullOrWhiteSpace(_username) || !string.IsNullOrWhiteSpace(_password))
-                {
-                    await AuthenticateAsync();
-                }
-
-                _headTimer = new Timer(async _ =>
-                {
-                    await SendHeartBeat();
-                }, null, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
-            }
-            catch (SocketException ex)
-            {
-                _connectStatus = TcpConnectStatusEnum.ConnectionFailed;
-                throw new RedisNetworkException($"无法连接到Redis服务器 {_host}:{_port}", ex);
-            }
-            catch (RedisAuthenticationException ex)
-            {
-                _connectStatus = TcpConnectStatusEnum.ConnectionFailed;
-                throw;
-            }
-            finally
-            {
-                _connectSemaphoreSlim.Release();
-            }
-        }
-
-        /// <summary>
-        /// 登录Redis服务器，发送AUTH命令进行身份验证，并根据服务器的响应更新连接状态
-        /// </summary>
-        /// <returns></returns>
-        /// <exception cref="Exception"></exception>
-        private async Task AuthenticateAsync()
-        {
-            if (_authenticateStatus == AuthenticateStatusEnum.Authenticated)
-            {
-                return;
-            }
-            _authenticateStatus = AuthenticateStatusEnum.Authenticating;
-
-            try
-            {
-                var authCommand = string.Empty;
-                if (string.IsNullOrWhiteSpace(_username))
-                {
-                    authCommand = $"AUTH {_password}";
-                }
-                else
-                {
-                    authCommand = $"AUTH {_username} {_password}";
-                }
-                var result = await SendCommandAsync(TransitionCommand(authCommand));
-                if (string.Equals(result, "ok", StringComparison.InvariantCultureIgnoreCase))
-                {
-                    _authenticateStatus = AuthenticateStatusEnum.Authenticated;
-                }
-                else
-                {
-                    _authenticateStatus = AuthenticateStatusEnum.AuthenticationFailed;
-                    throw new RedisAuthenticationException("用户名或者密码错误");
-                }
-            }
-            catch (RedisNetworkException ex)
-            {
-                throw;
-            }
-        }
-
-        /// <summary>
-        /// Tcp保活机制，定时发送PING命令以保持与Redis服务器的连接活跃，并处理可能出现的连接超时或异常情况
-        /// </summary>
-        /// <returns></returns>
-        private async Task SendHeartBeat()
-        {
-            if (_connectStatus is (TcpConnectStatusEnum.Disconnected or TcpConnectStatusEnum.ConnectionClose))
-            {
-                _headTimer.Dispose();
-                return;
-            }
-
-            try
-            {
-                var result = await SendCommandAsync(TransitionCommand("PING"));
-                if (string.Equals(result, "PONG", StringComparison.OrdinalIgnoreCase))
-                {
-                    return;
-                }
-                else
-                {
-                    await ReconnectAsync();
-                }
-            }
-            catch (SocketException ex)
-            {
-                await ReconnectAsync();
-                Console.WriteLine($"Socket Exception: {ex.Message}");
-            }
-            catch (RedisNetworkException ex)
-            {
-                await ReconnectAsync();
-                Console.WriteLine($"Socket Exception: {ex.Message}");
-            }
-        }
-
-        /// <summary>
-        /// 进行TCP重连
-        /// </summary>
-        /// <returns></returns>
-        private async Task ReconnectAsync()
-        {
-            if (_connectStatus is TcpConnectStatusEnum.Disconnected or TcpConnectStatusEnum.ConnectionFailed)
-            {
-                _stream.Dispose();
-                _tcpClient.Dispose();
-                _tcpClient = new TcpClient();
-                await _tcpClient.ConnectAsync(_host, _port);
-                _stream = _tcpClient.GetStream();
-                if (!string.IsNullOrWhiteSpace(_username) || !string.IsNullOrWhiteSpace(_password))
-                {
-                    await AuthenticateAsync();
-                }
-            }
-        }
-
-        /// <summary>
-        /// 主动关闭到Redis服务器的连接，释放相关资源，并从客户端字典中移除当前实例，以确保资源的正确管理和避免潜在的内存泄漏
-        /// </summary>
-        /// <returns></returns>
-        public async Task CloseConnectAsync()
-        {
-            await SendCommandAsync<string>(TransitionCommand("QUIT"));
-            this.Dispose();
-        }
-
-        /// <summary>
-        /// 发送命令
-        /// </summary>
-        /// <param name="command"></param>
-        /// <returns></returns>
-        public async Task<T> SendCommandAsync<T>(string command)
-        {
-            if (_connectStatus != TcpConnectStatusEnum.Connected)
-            {
-                throw new RedisNetworkException("当前连接不可用");
-            }
-
-            try
-            {
-                var sendBuffer = Encoding.UTF8.GetBytes(command);
-                await _stream.WriteAsync(sendBuffer, 0, sendBuffer.Length);
-
-                using var memoryStream = new MemoryStream();
-                var receiveBuffer = new byte[1024];
-                var readLength = 0;
-                var socketResult = await NetworkHelper.StockPollWaitForStreamToBeReadable(_tcpClient, 5000);
-                if (!socketResult)
-                {
-                    throw new Exception("Socket Poll Timeout");
-                }
-                while (_stream.DataAvailable && (readLength = await _stream.ReadAsync(receiveBuffer, 0, receiveBuffer.Length)) > 0)
-                {
-                    memoryStream.Write(receiveBuffer, 0, readLength);
-                }
-                var byteArray = memoryStream.ToArray();
-                return (T)AnalysisRequest(byteArray);
-            }
-            catch (RedisNetworkException ex)
-            {
-                Console.WriteLine(ex.Message);
-                throw;
-            }
+            return await _redisConnection.ExecuteAsync(command);
         }
     }
 }

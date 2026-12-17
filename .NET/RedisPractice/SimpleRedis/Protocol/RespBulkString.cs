@@ -11,16 +11,11 @@ namespace SimpleRedis.Protocol
     /// </summary>
     public sealed class RespBulkString : RespValue
     {
-        public byte[] Value { get; }
-
-        public RespBulkString(byte[] value)
-        {
-            Value = value;
-        }
+        public byte[]? Data { get; init; }
 
         public override string ToString()
         {
-            return System.Text.Encoding.UTF8.GetString(Value);
+            return System.Text.Encoding.UTF8.GetString(Data ?? Array.Empty<byte>());
         }
     }
 }

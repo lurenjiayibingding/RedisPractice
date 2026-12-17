@@ -1,10 +1,5 @@
-﻿using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
+﻿using System.Collections.Concurrent;
 using System.Threading.Channels;
-using System.Threading.Tasks;
 
 namespace SimpleRedis.Multiplexing
 {
@@ -13,17 +8,17 @@ namespace SimpleRedis.Multiplexing
         /// <summary>
         /// 等待发送的请求队列
         /// </summary>
-        private readonly Channel<PendingRequest> _responseChannel;
+        private readonly Channel<PendingRequest> _requestChannel;
 
         /// <summary>
         /// 已发送、等待 Redis 响应的请求队列
         /// </summary>
-        private readonly ConcurrentQueue<PendingRequest> _responseQueue;
+        private readonly ConcurrentQueue<PendingRequest> _pendingResponse;
 
         public RedisMultiplexer()
         {
-            _responseChannel = Channel.CreateUnbounded<PendingRequest>();
-            _responseQueue = new ConcurrentQueue<PendingRequest>();
+            _requestChannel = Channel.CreateUnbounded<PendingRequest>();
+            _pendingResponse = new ConcurrentQueue<PendingRequest>();
         }
 
         /// <summary>
@@ -32,7 +27,26 @@ namespace SimpleRedis.Multiplexing
         /// <returns></returns>
         public async Task<PendingRequest> ReadRequestAsync(CancellationToken cancellationToken = default)
         {
-            return await _responseChannel.Reader.ReadAsync(cancellationToken);
+            return await _requestChannel.Reader.ReadAsync(cancellationToken);
+        }
+
+        /// <summary>
+        /// 注册等待响应的请求
+        /// </summary>
+        /// <param name="request"></param>
+        public void RegisterPendingRequest(PendingRequest request)
+        {
+            _pendingResponse.Enqueue(request);
+        }
+
+        /// <summary>
+        /// 尝试获取已经响应的请求
+        /// </summary>
+        /// <param name="request"></param>
+        /// <returns></returns>
+        public bool TryGetPendingRequest(out PendingRequest request)
+        {
+            return _pendingResponse.TryDequeue(out request);
         }
 
         /// <summary>
@@ -42,7 +56,7 @@ namespace SimpleRedis.Multiplexing
         /// <returns></returns>
         public async Task WriteInCommandAsync(PendingRequest pendingRequest)
         {
-            await _responseChannel.Writer.WriteAsync(pendingRequest);
+            await _requestChannel.Writer.WriteAsync(pendingRequest);
         }
     }
 }

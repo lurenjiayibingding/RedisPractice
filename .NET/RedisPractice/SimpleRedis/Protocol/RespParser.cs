@@ -1,8 +1,4 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+﻿using System.Text;
 
 namespace SimpleRedis.Protocol
 {
@@ -30,6 +26,11 @@ namespace SimpleRedis.Protocol
         /// 上一个字符是否为'\r'
         /// </summary>
         private bool prevIsCR = false;
+
+        /// <summary>
+        /// 解析完成之后的事件
+        /// </summary>
+        public event Action<RespValue>? ResponseParsed;
 
         /// <summary>
         /// 构造函数
@@ -73,9 +74,9 @@ namespace SimpleRedis.Protocol
         /// </summary>
         /// <param name="responseBody"></param>
         /// <exception cref="NotSupportedException"></exception>
-        public void AnalysisRequest(byte[] responseBody)
+        public void AnalysisRequest(Span<byte> responseBody)
         {
-            if (responseBody == null || responseBody.Length == 0)
+            if (responseBody.IsEmpty)
             {
                 return;
             }
@@ -111,6 +112,7 @@ namespace SimpleRedis.Protocol
                         ParseUntilCRLF(responseBody, ref currentIndex);
                         break;
                     case RespParseState.ReadingLength:
+                        ParseByLength(responseBody, ref currentIndex);
                         break;
                     case RespParseState.ReadingCount:
                         break;
@@ -143,28 +145,115 @@ namespace SimpleRedis.Protocol
             }
         }
 
-        private void ParseUntilCRLF(byte[] responseBody, ref int index)
+        private void ParseUntilCRLF(Span<byte> responseBody, ref int index)
         {
+            //while (index < responseBody.Length)
+            //{
+            //    if (prevIsCR)
+            //    {
+            //        if (responseBody[index] == (byte)'\n')
+            //        {
+            //            var respValue = new RespSimpleString
+            //            {
+            //                Type = RespType.SimpleString,
+            //                Data = cacheContent.ToArray()
+            //            };
+            //            ResponseParsed?.Invoke(respValue);
+
+            //            parseState = RespParseState.ReadingTerminator;
+            //            index++;
+            //            prevIsCR = false;
+            //            return;
+            //        }
+            //        else
+            //        {
+            //            cacheContent.Add((byte)'\r');
+            //            prevIsCR = false;
+            //        }
+            //    }
+            //    if (responseBody[index] == (byte)'\r')
+            //    {
+            //        prevIsCR = true;
+            //        index++;
+            //    }
+            //    else
+            //    {
+            //        cacheContent.Add(responseBody[index]);
+            //        index++;
+            //    }
+            //}
+
+
+            cacheContent.AddRange(ReadEndWithCRLF(responseBody, ref index));
+
+            if (index < responseBody.Length)
+            {
+                var respValue = new RespSimpleString
+                {
+                    Type = RespType.SimpleString,
+                    Data = cacheContent.ToArray()
+                };
+                ResponseParsed?.Invoke(respValue);
+                parseState = RespParseState.ReadingTerminator;
+            }
+        }
+
+
+        private void ParseByLength(Span<byte> responseBody, ref int index)
+        {
+            if (parseState == RespParseState.ReadingLength)
+            {
+                cacheContent.AddRange(ReadEndWithCRLF(responseBody, ref index));
+                while (!(index < responseBody.Length))
+                {
+                    return;
+                }
+
+
+            }
+
+            Int32.TryParse(Encoding.UTF8.GetString(cacheContent.ToArray()), out int length);
+            parseState = RespParseState.ReadingValue;
+            if (!(index + length < responseBody.Length))
+            {
+                return;
+            }
+
+            cacheContent = new List<byte>(responseBody.Slice(index, length).ToArray());
+            var respValue = new RespBulkString
+            {
+                Type = RespType.BulkString,
+                Data = cacheContent.ToArray()
+            };
+            index += length;
+            ResponseParsed?.Invoke(respValue);
+            parseState = RespParseState.ReadingTerminator;
+
+            //后续再读取一个CRLF
+        }
+
+        private void ParseByCount(Span<byte> responseBody, ref int index)
+        {
+            // Implementation for parsing by count
+        }
+
+
+        private byte[] ReadEndWithCRLF(Span<byte> responseBody, ref int index)
+        {
+            var cache = new List<byte>();
             while (index < responseBody.Length)
             {
                 if (prevIsCR)
                 {
                     if (responseBody[index] == (byte)'\n')
                     {
-                        var respValue = new RespSimpleString
-                        {
-                            Data = cacheContent.ToArray()
-                        };
-
-
-                        parseState = RespParseState.ReadingTerminator;
                         index++;
                         prevIsCR = false;
-                        return;
+                        return cache.ToArray();
                     }
                     else
                     {
-                        cacheContent.Add((byte)'\r');
+                        cache.Add((byte)'\r');
                         prevIsCR = false;
                     }
                 }
@@ -175,10 +264,11 @@ namespace SimpleRedis.Protocol
                 }
                 else
                 {
-                    cacheContent.Add(responseBody[index]);
+                    cache.Add(responseBody[index]);
                     index++;
                 }
             }
+            return cache.ToArray();
         }
     }
 }

@@ -11,6 +11,6 @@ namespace SimpleRedis.Protocol
     /// </summary>
     public abstract class RespValue
     {
-        public RespType Type { get; }
+        public RespType Type { get; init; }
     }
 }
